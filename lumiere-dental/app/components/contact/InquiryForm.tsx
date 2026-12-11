@@ -16,11 +16,19 @@ type Status = "idle" | "submitting" | "success" | "error";
 // The order the fields appear in. Used to focus the first field with a problem.
 const FIELD_ORDER: (keyof InquiryValues)[] = ["name", "email", "phone", "subject", "message"];
 
+const GENERIC_ERROR =
+  "Sorry, something went wrong and your message was not sent. Please try again, or call us instead.";
+const RATE_LIMIT_ERROR =
+  "You have sent several messages recently. Please wait a little while and try again, or call us instead.";
+
 export function InquiryForm() {
   const [values, setValues] = useState<InquiryValues>(emptyInquiry);
   const [errors, setErrors] = useState<InquiryErrors>({});
   const [status, setStatus] = useState<Status>("idle");
+  const [errorMessage, setErrorMessage] = useState(GENERIC_ERROR);
+  const [trap, setTrap] = useState(""); // honeypot: real visitors never fill this
   const bannerRef = useRef<HTMLDivElement>(null);
+  const sendingRef = useRef(false); // blocks double clicks instantly
 
   // When a success or error message appears, move focus to it so screen readers announce it.
   useEffect(() => {
@@ -34,34 +42,53 @@ export function InquiryForm() {
     if (status === "success" || status === "error") setStatus("idle");
   }
 
+  function focusFirstProblem(found: InquiryErrors) {
+    const firstBad = FIELD_ORDER.find((field) => found[field]);
+    if (firstBad) document.getElementById(`inquiry-${firstBad}`)?.focus();
+  }
+
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault(); // stop the browser from reloading the page
-    if (status === "submitting") return; // ignore double clicks
+    if (sendingRef.current) return; // a request is already on its way
 
+    // Quick check in the browser. The server checks everything again.
     const found = validateInquiry(values);
     setErrors(found);
-
-    const firstBad = FIELD_ORDER.find((field) => found[field]);
-    if (firstBad) {
-      document.getElementById(`inquiry-${firstBad}`)?.focus();
+    if (Object.keys(found).length > 0) {
+      focusFirstProblem(found);
       return;
     }
 
+    sendingRef.current = true;
     setStatus("submitting");
+
     try {
-      await submitInquiry(values);
-      setValues(emptyInquiry); // clear the form only on success
-      setErrors({});
-      setStatus("success");
-    } catch {
-      setStatus("error"); // keep what the patient typed so they can try again
+      const result = await submitInquiry(values, trap);
+
+      if (result.ok) {
+        // The server confirmed the database insert. Only now do we clear the form.
+        setValues(emptyInquiry);
+        setErrors({});
+        setTrap("");
+        setStatus("success");
+      } else if (result.kind === "validation") {
+        // The server found a problem the browser check missed. Keep what was typed.
+        setErrors(result.errors);
+        focusFirstProblem(result.errors);
+        setStatus("idle");
+      } else {
+        setErrorMessage(result.kind === "rate_limited" ? RATE_LIMIT_ERROR : GENERIC_ERROR);
+        setStatus("error"); // keep what the patient typed so they can try again
+      }
+    } finally {
+      sendingRef.current = false;
     }
   }
 
   const submitting = status === "submitting";
 
   return (
-    <form onSubmit={handleSubmit} noValidate className="space-y-5" aria-label="Inquiry form">
+    <form onSubmit={handleSubmit} noValidate className="relative space-y-5" aria-label="Inquiry form">
       {status === "success" && (
         <div
           ref={bannerRef}
@@ -71,8 +98,8 @@ export function InquiryForm() {
         >
           <CheckIcon className="mt-0.5 shrink-0" />
           <p className="text-sm">
-            <strong className="font-semibold">Thank you! Your demo inquiry was submitted.</strong> This
-            is a demonstration, so nothing was sent or saved.
+            <strong className="font-semibold">Thank you! Your message has been sent.</strong> A member
+            of our team will get back to you soon.
           </p>
         </div>
       )}
@@ -84,10 +111,23 @@ export function InquiryForm() {
           role="alert"
           className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 outline-none"
         >
-          <strong className="font-semibold">Sorry, something went wrong.</strong> Your message was not
-          sent. Please try again, or call us instead.
+          {errorMessage}
         </div>
       )}
+
+      {/* Honeypot: hidden from people and screen readers, but bots fill it in. */}
+      <div aria-hidden="true" className="absolute -left-[9999px] h-0 w-0 overflow-hidden">
+        <label htmlFor="inquiry-fax">Fax (leave this field empty)</label>
+        <input
+          id="inquiry-fax"
+          name="fax"
+          type="text"
+          tabIndex={-1}
+          autoComplete="off"
+          value={trap}
+          onChange={(e) => setTrap(e.target.value)}
+        />
+      </div>
 
       <div className="grid gap-5 sm:grid-cols-2">
         <TextField

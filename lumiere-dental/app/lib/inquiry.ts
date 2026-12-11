@@ -24,24 +24,31 @@ export function validateInquiry(values: InquiryValues): InquiryErrors {
 
   if (values.name.trim().length < 2) {
     errors.name = "Please enter your full name.";
+  } else if (values.name.trim().length > 120) {
+    errors.name = "Please keep your name under 120 characters.";
   }
 
   if (values.email.trim() === "") {
     errors.email = "Please enter your email address.";
-  } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.email.trim())) {
+  } else if (
+    values.email.trim().length > 254 ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.email.trim())
+  ) {
     errors.email = "Please enter a valid email address, like name@example.com.";
   }
 
   // Phone is optional: only check it when the patient typed something.
   if (values.phone.trim() !== "") {
     const digits = values.phone.replace(/\D/g, "");
-    if (digits.length < 10 || digits.length > 11) {
+    if (digits.length < 10 || digits.length > 11 || values.phone.trim().length > 30) {
       errors.phone = "Please enter a valid US phone number, or leave this blank.";
     }
   }
 
   if (values.subject.trim().length < 3) {
     errors.subject = "Please enter a short subject.";
+  } else if (values.subject.trim().length > 150) {
+    errors.subject = "Please keep the subject under 150 characters.";
   }
 
   if (values.message.trim().length < 10) {
@@ -53,20 +60,74 @@ export function validateInquiry(values: InquiryValues): InquiryErrors {
   return errors;
 }
 
-/**
- * FRONTEND-ONLY DEMO SUBMISSION.
- * ----------------------------------------------------------------------
- * This does NOT send or save anything. It just waits a moment to imitate a
- * network request. In a later task, replace the body of this function with a
- * real call (for example to a Supabase-backed API route). The form component
- * will not need to change.
- *
- * Set SIMULATE_FAILURE to true to see how the error message looks.
- */
-const SIMULATE_FAILURE = false;
+/** Removes invisible control characters (keeps tabs and line breaks), then trims. */
+export function clean(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const code = ch.charCodeAt(0);
+    if (code === 9 || code === 10 || code === 13 || (code >= 32 && code !== 127)) out += ch;
+  }
+  return out.trim();
+}
 
-export async function submitInquiry(values: InquiryValues): Promise<void> {
-  void values; // not used yet, because nothing is sent
-  await new Promise((resolve) => setTimeout(resolve, 1200));
-  if (SIMULATE_FAILURE) throw new Error("Simulated failure");
+/**
+ * Tidies the text before it is validated and stored. The server does this too,
+ * so it never trusts what the browser sent. We do NOT strip HTML here:
+ * React shows stored text as plain text, so it can never run as code.
+ */
+export function normalizeInquiry(values: InquiryValues): InquiryValues {
+  return {
+    name: clean(values.name).replace(/\s+/g, " "),
+    email: clean(values.email).toLowerCase(),
+    phone: clean(values.phone),
+    subject: clean(values.subject).replace(/\s+/g, " "),
+    message: clean(values.message).replace(/\r\n/g, "\n"),
+  };
+}
+
+/* ---------- Sending the inquiry to our own server route ---------- */
+
+export type SubmitResult =
+  | { ok: true }
+  | { ok: false; kind: "validation"; errors: InquiryErrors }
+  | { ok: false; kind: "rate_limited" }
+  | { ok: false; kind: "server" };
+
+type ApiBody = { ok?: boolean; fieldErrors?: InquiryErrors };
+
+/**
+ * Sends the inquiry to /api/inquiries and reports what really happened.
+ * It returns ok:true ONLY when the server confirms the database insert.
+ * `trap` is the hidden honeypot field. Real visitors never fill it.
+ */
+export async function submitInquiry(values: InquiryValues, trap = ""): Promise<SubmitResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000); // give up after 15 seconds
+
+  try {
+    const response = await fetch("/api/inquiries", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...values, fax: trap }),
+      signal: controller.signal,
+    });
+
+    let data: ApiBody = {};
+    try {
+      data = (await response.json()) as ApiBody;
+    } catch {
+      // The response was not JSON. Treated as a server error below.
+    }
+
+    if (response.ok && data.ok === true) return { ok: true };
+    if (response.status === 422 && data.fieldErrors) {
+      return { ok: false, kind: "validation", errors: data.fieldErrors };
+    }
+    if (response.status === 429) return { ok: false, kind: "rate_limited" };
+    return { ok: false, kind: "server" };
+  } catch {
+    return { ok: false, kind: "server" }; // network down or timed out
+  } finally {
+    clearTimeout(timer);
+  }
 }

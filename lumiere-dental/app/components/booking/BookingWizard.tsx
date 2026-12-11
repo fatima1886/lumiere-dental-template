@@ -2,8 +2,17 @@
 
 import { useEffect, useRef, useState } from "react";
 import { clinic } from "@/config/clinic";
-import { getTreatment, treatments } from "@/data/treatment";
-import { fromDateKey, getSlots } from "@/data/availability";
+import { useApi } from "../../lib/useApi";
+import {
+  formatDateLong,
+  formatSlotLong,
+  formatSlotTime,
+  formatSlotTimeWithZone,
+  timeZoneName,
+  validatePatient,
+  type BookingTreatment,
+  type PatientErrors,
+} from "../../lib/booking";
 import { DatePicker } from "./DatePicker";
 import { CheckIcon, CloseIcon } from "../ui/Icons";
 
@@ -16,50 +25,128 @@ const STEP_TITLES = [
   "Review and confirm",
 ];
 
-type Errors = { name?: string; email?: string; phone?: string };
+type TreatmentsResponse = { treatments: BookingTreatment[] };
+type SlotsResponse = { timezone: string; slots: string[] };
+type Confirmation = { treatmentName: string; startsAt: string; timezone: string };
 
-type Props = {
-  initialTreatmentId?: string;
-  onClose: () => void;
+type BookingOutcome =
+  | { ok: true; confirmation: Confirmation }
+  | { ok: false; kind: "validation"; errors: PatientErrors }
+  | {
+      ok: false;
+      kind:
+        | "slot_unavailable"
+        | "treatment_unavailable"
+        | "too_many_bookings"
+        | "rate_limited"
+        | "server";
+    };
+
+type BookingApiBody = {
+  ok?: boolean;
+  error?: string;
+  fieldErrors?: PatientErrors;
+  booking?: { treatmentName?: string; startsAt?: string; timezone?: string } | null;
 };
 
-function formatLongDate(dateKey: string) {
-  return fromDateKey(dateKey).toLocaleDateString("en-US", {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-    year: "numeric",
-  });
+/** Sends the booking to our server and reports exactly what happened. */
+async function bookAppointment(payload: {
+  treatment: string;
+  slot: string;
+  name: string;
+  email: string;
+  phone: string;
+  fax: string;
+}): Promise<BookingOutcome> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+
+  try {
+    const response = await fetch("/api/booking", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    let body: BookingApiBody = {};
+    try {
+      body = (await response.json()) as BookingApiBody;
+    } catch {
+      // not JSON: treated as a server error below
+    }
+
+    if (response.ok && body.ok === true && body.booking) {
+      return {
+        ok: true,
+        confirmation: {
+          treatmentName: body.booking.treatmentName ?? "",
+          startsAt: body.booking.startsAt ?? payload.slot,
+          timezone: body.booking.timezone ?? "",
+        },
+      };
+    }
+    if (response.ok && body.ok === true) {
+      // Honeypot answer: nothing was booked, and no real visitor ever gets here.
+      return { ok: false, kind: "server" };
+    }
+    if (response.status === 422 && body.fieldErrors) {
+      return { ok: false, kind: "validation", errors: body.fieldErrors };
+    }
+    if (body.error === "slot_unavailable") return { ok: false, kind: "slot_unavailable" };
+    if (body.error === "treatment_unavailable") return { ok: false, kind: "treatment_unavailable" };
+    if (body.error === "too_many_bookings") return { ok: false, kind: "too_many_bookings" };
+    if (response.status === 429) return { ok: false, kind: "rate_limited" };
+    return { ok: false, kind: "server" };
+  } catch {
+    return { ok: false, kind: "server" }; // network down or timed out
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-function validate(name: string, email: string, phone: string): Errors {
-  const errors: Errors = {};
-  if (name.trim().length < 2) errors.name = "Please enter your full name.";
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) errors.email = "Please enter a valid email address.";
-  const digits = phone.replace(/\D/g, "");
-  if (digits.length < 10 || digits.length > 11) errors.phone = "Please enter a valid US phone number.";
-  return errors;
-}
+type Props = {
+  initialTreatmentId?: string; // a treatment slug, e.g. "teeth-cleaning"
+  onClose: () => void;
+};
 
 export function BookingWizard({ initialTreatmentId, onClose }: Props) {
   // Each answer the patient gives is stored in its own piece of state.
   const [step, setStep] = useState(1);
-  const [treatmentId, setTreatmentId] = useState<string | null>(
-    getTreatment(initialTreatmentId)?.id ?? null,
-  );
+  const [treatmentSlug, setTreatmentSlug] = useState<string | null>(initialTreatmentId ?? null);
   const [dateKey, setDateKey] = useState<string | null>(null);
-  const [time, setTime] = useState<string | null>(null);
+  const [slot, setSlot] = useState<string | null>(null); // the chosen start time (ISO)
+  const [timezone, setTimezone] = useState<string | null>(null); // the clinic's timezone
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
-  const [errors, setErrors] = useState<Errors>({});
-  const [confirmed, setConfirmed] = useState(false);
+  const [errors, setErrors] = useState<PatientErrors>({});
+  const [trap, setTrap] = useState(""); // honeypot: real visitors never fill this
+  const [notice, setNotice] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const previouslyFocused = useRef<HTMLElement | null>(null);
+  const sendingRef = useRef(false); // blocks double clicks instantly
 
-  const treatment = getTreatment(treatmentId);
+  // The real list of published treatments, loaded from the database.
+  const treatmentsApi = useApi<TreatmentsResponse>("/api/booking/treatments", attempt);
+  const treatmentList = treatmentsApi.data?.treatments ?? [];
+  const treatment = treatmentList.find((t) => t.slug === treatmentSlug) ?? null;
+  // The patient clicked a treatment that is not (or no longer) published.
+  const preselectedUnavailable =
+    treatmentsApi.data !== null &&
+    initialTreatmentId !== undefined &&
+    treatment === null &&
+    !treatmentList.some((t) => t.slug === initialTreatmentId);
+
+  function handleClose() {
+    if (!sendingRef.current) onClose(); // do not close while a booking is being saved
+  }
 
   // Lock page scrolling while the wizard is open, and give focus back on close.
   useEffect(() => {
@@ -75,13 +162,13 @@ export function BookingWizard({ initialTreatmentId, onClose }: Props) {
   // Move focus to the step title whenever the step changes (helps screen readers).
   useEffect(() => {
     headingRef.current?.focus();
-  }, [step, confirmed]);
+  }, [step, confirmation]);
 
   // Escape closes the wizard. Tab is kept inside the dialog.
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
-        onClose();
+        if (!sendingRef.current) onClose();
         return;
       }
       if (e.key !== "Tab" || !dialogRef.current) return;
@@ -104,14 +191,15 @@ export function BookingWizard({ initialTreatmentId, onClose }: Props) {
   }, [onClose]);
 
   const canContinue =
-    (step === 1 && treatmentId !== null) ||
+    (step === 1 && treatment !== null) ||
     (step === 2 && dateKey !== null) ||
-    (step === 3 && time !== null) ||
+    (step === 3 && slot !== null) ||
     step === 4;
 
   function goNext() {
+    setNotice(null);
     if (step === 4) {
-      const found = validate(name, email, phone);
+      const found = validatePatient({ name, email, phone });
       setErrors(found);
       if (Object.keys(found).length > 0) return;
     }
@@ -119,32 +207,106 @@ export function BookingWizard({ initialTreatmentId, onClose }: Props) {
   }
 
   function goBack() {
+    setNotice(null);
+    setSubmitError(null);
     setStep((s) => Math.max(1, s - 1));
   }
 
-  function chooseDate(key: string) {
-    setDateKey(key);
-    setTime(null); // a new date means the old time no longer applies
+  function jumpTo(target: number) {
+    setNotice(null);
+    setSubmitError(null);
+    setStep(target);
   }
 
-  // ---------- Success screen (demo only) ----------
-  if (confirmed && treatment && dateKey && time) {
+  function chooseTreatment(slug: string) {
+    setNotice(null);
+    if (slug === treatmentSlug) return;
+    setTreatmentSlug(slug);
+    // A different treatment has a different length, so the old date and time no longer apply.
+    setDateKey(null);
+    setSlot(null);
+    setTimezone(null);
+  }
+
+  function chooseDate(key: string) {
+    setNotice(null);
+    setDateKey(key);
+    setSlot(null); // a new date means the old time no longer applies
+  }
+
+  function chooseSlot(iso: string, zone: string) {
+    setNotice(null);
+    setSlot(iso);
+    setTimezone(zone);
+  }
+
+  async function confirmBooking() {
+    if (sendingRef.current || !treatment || !slot) return;
+
+    sendingRef.current = true;
+    setSubmitting(true);
+    setSubmitError(null);
+
+    try {
+      const result = await bookAppointment({
+        treatment: treatment.slug,
+        slot,
+        name,
+        email,
+        phone,
+        fax: trap,
+      });
+
+      if (result.ok) {
+        setConfirmation(result.confirmation); // shown only after the database saved it
+      } else if (result.kind === "validation") {
+        setErrors(result.errors);
+        setStep(4);
+      } else if (result.kind === "slot_unavailable") {
+        setSlot(null);
+        setNotice("Sorry, that time is no longer available. Please choose another time.");
+        setStep(3);
+      } else if (result.kind === "treatment_unavailable") {
+        setTreatmentSlug(null);
+        setDateKey(null);
+        setSlot(null);
+        setNotice("Sorry, that treatment can't be booked online right now. Please choose another.");
+        setStep(1);
+      } else if (result.kind === "too_many_bookings") {
+        setSubmitError(
+          "This email address already has several upcoming appointments. Please call us to book more.",
+        );
+      } else if (result.kind === "rate_limited") {
+        setSubmitError("Too many attempts. Please wait a little while and try again, or call us.");
+      } else {
+        setSubmitError("Sorry, something went wrong and your appointment was not booked. Please try again.");
+      }
+    } finally {
+      sendingRef.current = false;
+      setSubmitting(false);
+    }
+  }
+
+  // ---------- Confirmation screen (shown only after the database saved the booking) ----------
+  if (confirmation) {
     return (
-      <Shell dialogRef={dialogRef} onClose={onClose} labelledBy="wizard-title">
+      <Shell dialogRef={dialogRef} onClose={handleClose} labelledBy="wizard-title">
         <div className="animate-wizard-in px-6 py-10 text-center sm:px-10">
           <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-brand-50 text-brand-600">
             <CheckIcon width={28} height={28} />
           </span>
           <h2 id="wizard-title" ref={headingRef} tabIndex={-1} className="mt-5 text-2xl font-semibold outline-none">
-            Demo booking complete
+            Appointment requested
           </h2>
           <p className="mt-3 text-muted">
-            Thank you, {name.trim().split(" ")[0]}. This is a demonstration, so{" "}
-            <strong className="font-semibold text-ink">no real appointment was created</strong> and no email
-            was sent.
+            Thank you, {name.trim().split(" ")[0]}. Your request has been received and is waiting for
+            the clinic to confirm it. Please keep these details. We are not sending confirmation emails
+            yet.
           </p>
           <p className="mt-4 rounded-xl bg-surface p-4 text-sm">
-            {treatment.name} · {formatLongDate(dateKey)} · {time}
+            <strong className="block font-semibold">{confirmation.treatmentName}</strong>
+            {formatSlotLong(confirmation.startsAt, confirmation.timezone)}
+            <span className="mt-1 block text-muted">{clinic.name}</span>
           </p>
           <button
             type="button"
@@ -158,10 +320,8 @@ export function BookingWizard({ initialTreatmentId, onClose }: Props) {
     );
   }
 
-  const slots = dateKey ? getSlots(dateKey) : [];
-
   return (
-    <Shell dialogRef={dialogRef} onClose={onClose} labelledBy="wizard-title">
+    <Shell dialogRef={dialogRef} onClose={handleClose} labelledBy="wizard-title">
       {/* Header and progress */}
       <div className="border-b border-line px-5 pb-4 pt-5 sm:px-8">
         <div className="flex items-start justify-between gap-4">
@@ -180,7 +340,7 @@ export function BookingWizard({ initialTreatmentId, onClose }: Props) {
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="Close booking"
             className="rounded-full p-2 text-muted transition-colors hover:bg-surface hover:text-ink"
           >
@@ -202,77 +362,87 @@ export function BookingWizard({ initialTreatmentId, onClose }: Props) {
         </div>
       </div>
 
-      {/* Demo notice */}
-      <p className="bg-brand-50 px-5 py-2 text-xs text-brand-700 sm:px-8">
-        <strong>Demo mode:</strong> the dates and times below are sample data, not real availability.
-      </p>
-
       {/* Step content */}
       <div key={step} className="animate-wizard-in min-h-0 flex-1 overflow-y-auto px-5 py-6 sm:px-8">
-        {step === 1 && (
-          <fieldset>
-            <legend className="sr-only">Treatment</legend>
-            <div className="grid gap-3 sm:grid-cols-2">
-              {treatments.map((t) => {
-                const active = t.id === treatmentId;
-                return (
-                  <label
-                    key={t.id}
-                    className={`flex cursor-pointer items-start gap-3 rounded-xl border p-4 transition-colors focus-within:ring-2 focus-within:ring-brand-500 ${
-                      active ? "border-brand-600 bg-brand-50" : "border-line hover:border-brand-200"
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="treatment"
-                      value={t.id}
-                      checked={active}
-                      onChange={() => setTreatmentId(t.id)}
-                      className="mt-1 h-4 w-4 accent-brand-600"
-                    />
-                    <span>
-                      <span className="block font-semibold">{t.name}</span>
-                      <span className="block text-sm text-muted">About {t.duration}</span>
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
-          </fieldset>
+        {notice && (
+          <p role="alert" className="mb-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+            {notice}
+          </p>
         )}
 
-        {step === 2 && <DatePicker selected={dateKey} onSelect={chooseDate} />}
-
-        {step === 3 && dateKey && (
+        {step === 1 && (
           <div>
-            <p className="mb-4 text-muted">{formatLongDate(dateKey)}</p>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-              {slots.map((slot) => {
-                const active = slot.time === time;
-                return (
-                  <button
-                    key={slot.time}
-                    type="button"
-                    disabled={!slot.available}
-                    onClick={() => setTime(slot.time)}
-                    aria-pressed={active}
-                    aria-label={slot.available ? slot.time : `${slot.time}, unavailable`}
-                    className={[
-                      "rounded-lg border px-3 py-3 text-sm font-medium transition-colors",
-                      active
-                        ? "border-brand-600 bg-brand-600 text-white"
-                        : slot.available
-                          ? "border-line hover:border-brand-500 hover:bg-brand-50"
-                          : "cursor-not-allowed border-transparent bg-surface text-muted/50 line-through",
-                    ].join(" ")}
-                  >
-                    {slot.time}
-                  </button>
-                );
-              })}
-            </div>
-            <p className="mt-4 text-xs text-muted">Crossed-out times are already taken (sample data).</p>
+            {treatmentsApi.loading && <p className="text-muted">Loading treatments...</p>}
+
+            {treatmentsApi.error && (
+              <p className="text-sm text-red-600">
+                We could not load the treatments.{" "}
+                <button
+                  type="button"
+                  onClick={() => setAttempt((n) => n + 1)}
+                  className="font-semibold underline"
+                >
+                  Try again
+                </button>
+              </p>
+            )}
+
+            {preselectedUnavailable && (
+              <p className="mb-5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+                That treatment can&apos;t be booked online right now. Please choose another one or call us.
+              </p>
+            )}
+
+            {treatmentsApi.data && treatmentList.length === 0 && (
+              <p className="text-muted">No treatments are available for online booking right now.</p>
+            )}
+
+            {treatmentList.length > 0 && (
+              <fieldset>
+                <legend className="sr-only">Treatment</legend>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {treatmentList.map((t) => {
+                    const active = t.slug === treatmentSlug;
+                    return (
+                      <label
+                        key={t.slug}
+                        className={`flex cursor-pointer items-start gap-3 rounded-xl border p-4 transition-colors focus-within:ring-2 focus-within:ring-brand-500 ${
+                          active ? "border-brand-600 bg-brand-50" : "border-line hover:border-brand-200"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="treatment"
+                          value={t.slug}
+                          checked={active}
+                          onChange={() => chooseTreatment(t.slug)}
+                          className="mt-1 h-4 w-4 accent-brand-600"
+                        />
+                        <span>
+                          <span className="block font-semibold">{t.name}</span>
+                          <span className="block text-sm text-muted">About {t.durationMinutes} min</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </fieldset>
+            )}
           </div>
+        )}
+
+        {step === 2 && treatment && (
+          <DatePicker treatmentSlug={treatment.slug} selected={dateKey} onSelect={chooseDate} />
+        )}
+
+        {step === 3 && treatment && dateKey && (
+          <TimeStep
+            treatmentSlug={treatment.slug}
+            dateKey={dateKey}
+            selectedSlot={slot}
+            onSelect={chooseSlot}
+            onChangeDate={() => jumpTo(2)}
+          />
         )}
 
         {step === 4 && (
@@ -282,8 +452,22 @@ export function BookingWizard({ initialTreatmentId, onClose }: Props) {
               e.preventDefault();
               goNext();
             }}
-            className="space-y-5"
+            className="relative space-y-5"
           >
+            {/* Honeypot: hidden from people and screen readers, but bots fill it in. */}
+            <div aria-hidden="true" className="absolute -left-[9999px] h-0 w-0 overflow-hidden">
+              <label htmlFor="patient-fax">Fax (leave this field empty)</label>
+              <input
+                id="patient-fax"
+                name="fax"
+                type="text"
+                tabIndex={-1}
+                autoComplete="off"
+                value={trap}
+                onChange={(e) => setTrap(e.target.value)}
+              />
+            </div>
+
             <Field
               id="patient-name"
               label="Full name"
@@ -312,23 +496,29 @@ export function BookingWizard({ initialTreatmentId, onClose }: Props) {
               hint="For example (555) 123-4567"
             />
             <p className="text-xs text-muted">
-              In this demo, nothing you type is saved or sent anywhere.
+              We only use these details to manage your appointment. Please do not include medical
+              information here.
             </p>
           </form>
         )}
 
-        {step === 5 && treatment && dateKey && time && (
+        {step === 5 && treatment && dateKey && slot && timezone && (
           <div>
+            {submitError && (
+              <p role="alert" className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+                {submitError}
+              </p>
+            )}
             <dl className="divide-y divide-line rounded-xl border border-line">
-              <SummaryRow label="Treatment" value={treatment.name} onChange={() => setStep(1)} />
-              <SummaryRow label="Date" value={formatLongDate(dateKey)} onChange={() => setStep(2)} />
-              <SummaryRow label="Time" value={time} onChange={() => setStep(3)} />
-              <SummaryRow label="Name" value={name.trim()} onChange={() => setStep(4)} />
-              <SummaryRow label="Email" value={email.trim()} onChange={() => setStep(4)} />
-              <SummaryRow label="Phone" value={phone.trim()} onChange={() => setStep(4)} />
+              <SummaryRow label="Treatment" value={treatment.name} onChange={() => jumpTo(1)} />
+              <SummaryRow label="Date" value={formatDateLong(dateKey)} onChange={() => jumpTo(2)} />
+              <SummaryRow label="Time" value={formatSlotTimeWithZone(slot, timezone)} onChange={() => jumpTo(3)} />
+              <SummaryRow label="Name" value={name.trim()} onChange={() => jumpTo(4)} />
+              <SummaryRow label="Email" value={email.trim()} onChange={() => jumpTo(4)} />
+              <SummaryRow label="Phone" value={phone.trim()} onChange={() => jumpTo(4)} />
             </dl>
             <p className="mt-4 text-xs text-muted">
-              Location: {clinic.name}. Confirming here only completes the demo.
+              Location: {clinic.name}. Your appointment will be requested now and the clinic will confirm it.
             </p>
           </div>
         )}
@@ -339,7 +529,7 @@ export function BookingWizard({ initialTreatmentId, onClose }: Props) {
         <button
           type="button"
           onClick={goBack}
-          disabled={step === 1}
+          disabled={step === 1 || submitting}
           className="rounded-full px-5 py-2.5 font-medium text-ink transition-colors hover:bg-surface disabled:invisible"
         >
           Back
@@ -356,14 +546,92 @@ export function BookingWizard({ initialTreatmentId, onClose }: Props) {
         ) : (
           <button
             type="button"
-            onClick={() => setConfirmed(true)}
-            className="rounded-full bg-brand-600 px-6 py-2.5 font-semibold text-white transition-colors hover:bg-brand-700"
+            onClick={confirmBooking}
+            disabled={submitting}
+            className="rounded-full bg-brand-600 px-6 py-2.5 font-semibold text-white transition-colors hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-70"
           >
-            Confirm Appointment
+            {submitting ? "Booking..." : "Confirm Appointment"}
           </button>
         )}
       </div>
     </Shell>
+  );
+}
+
+/* ---------- Step 3: real available times for the chosen date ---------- */
+
+function TimeStep({
+  treatmentSlug,
+  dateKey,
+  selectedSlot,
+  onSelect,
+  onChangeDate,
+}: {
+  treatmentSlug: string;
+  dateKey: string;
+  selectedSlot: string | null;
+  onSelect: (slot: string, timezone: string) => void;
+  onChangeDate: () => void;
+}) {
+  const [attempt, setAttempt] = useState(0);
+  const { data, error, loading } = useApi<SlotsResponse>(
+    `/api/booking/slots?treatment=${encodeURIComponent(treatmentSlug)}&date=${dateKey}`,
+    attempt,
+  );
+
+  return (
+    <div>
+      <p className="mb-4 text-muted">{formatDateLong(dateKey)}</p>
+
+      {loading && <p className="text-muted">Loading available times...</p>}
+
+      {error && (
+        <p className="text-sm text-red-600">
+          We could not load the available times.{" "}
+          <button type="button" onClick={() => setAttempt((n) => n + 1)} className="font-semibold underline">
+            Try again
+          </button>
+        </p>
+      )}
+
+      {data && data.slots.length === 0 && (
+        <p className="text-muted">
+          No times are left on this day.{" "}
+          <button type="button" onClick={onChangeDate} className="font-semibold text-brand-700 underline">
+            Choose another date
+          </button>
+        </p>
+      )}
+
+      {data && data.slots.length > 0 && (
+        <>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            {data.slots.map((iso) => {
+              const active = iso === selectedSlot;
+              return (
+                <button
+                  key={iso}
+                  type="button"
+                  onClick={() => onSelect(iso, data.timezone)}
+                  aria-pressed={active}
+                  className={[
+                    "rounded-lg border px-3 py-3 text-sm font-medium transition-colors",
+                    active
+                      ? "border-brand-600 bg-brand-600 text-white"
+                      : "border-line hover:border-brand-500 hover:bg-brand-50",
+                  ].join(" ")}
+                >
+                  {formatSlotTime(iso, data.timezone)}
+                </button>
+              );
+            })}
+          </div>
+          <p className="mt-4 text-xs text-muted">
+            Times are shown in {timeZoneName(data.slots[0], data.timezone)} (the clinic&apos;s time).
+          </p>
+        </>
+      )}
+    </div>
   );
 }
 

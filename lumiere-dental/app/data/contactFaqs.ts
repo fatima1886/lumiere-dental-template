@@ -13,8 +13,7 @@ export const contactFaqs: Faq[] = [
   {
     question: "How quickly will I hear back?",
     answer:
-      "In this demo nothing is sent. A real clinic would state its typical reply time here, for example one business day.",
-  },
+      "We aim to reply within one business day. For anything urgent, please call the clinic directly.",  },
   {
     question: "Is this form suitable for dental emergencies?",
     answer:
